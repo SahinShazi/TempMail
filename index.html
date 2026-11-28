@@ -107,7 +107,7 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
     <div id="list" class="border-t border-white/10"></div>
   </section>
 
-  <p class="text-center text-xs text-slate-500 mt-6">Powered by Mail.tm. Messages are removed when you delete the address.</p>
+  <p class="text-center text-xs text-slate-500 mt-6">Powered by Catchmail Public API. Messages are cleared locally when you reset the address.</p>
 </div>
 
 <!-- Message viewer -->
@@ -142,11 +142,11 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
 <div id="confirm" class="hidden fixed inset-0 z-50 flex items-center justify-center px-6" role="alertdialog" aria-modal="true" aria-labelledby="cTitle">
   <div class="absolute inset-0" style="background:rgba(4,6,14,.7)"></div>
   <div class="sheet glass-strong relative rounded-3xl p-5 w-full max-w-sm">
-    <h3 id="cTitle" class="text-base font-semibold">Delete this address?</h3>
-    <p class="text-sm text-slate-400 mt-1.5">The address and all its messages will be removed. A new address is created for you right away.</p>
+    <h3 id="cTitle" class="text-base font-semibold">Reset this address?</h3>
+    <p class="text-sm text-slate-400 mt-1.5">Your current view and local read status will be cleared and a new temporary address will be created.</p>
     <div class="grid grid-cols-2 gap-2 mt-5">
       <button id="cNo" class="btn btn-ghost rounded-xl py-2.5 text-sm font-medium">Keep it</button>
-      <button id="cYes" class="btn rounded-xl py-2.5 text-sm font-medium" style="background:#e5486a;color:#fff">Delete</button>
+      <button id="cYes" class="btn rounded-xl py-2.5 text-sm font-medium" style="background:#e5486a;color:#fff">Reset</button>
     </div>
   </div>
 </div>
@@ -159,13 +159,12 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
 <script>
 (() => {
   'use strict';
-  // Only use the active, verified Mail.tm endpoint
-  const API_BASE = 'https://api.mail.tm';
-  const KEY = 'tempmail_pro_session';
-  const READ_KEY = 'tempmail_pro_read';
+  const API_BASE = 'https://api.catchmail.io/api/v1';
+  const DOMAIN = 'catchmail.io';
+  const ADDR_KEY = 'tempmail_catchmail_addr';
+  const READ_KEY = 'tempmail_catchmail_read';
   const $ = (id) => document.getElementById(id);
 
-  // Safe in-memory fallback if localStorage is blocked in restrictive WebViews
   const memStore = {};
   const store = {
     get(k) { try { return localStorage.getItem(k); } catch (_) { return memStore[k] || null; } },
@@ -173,8 +172,7 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
     del(k) { try { localStorage.removeItem(k); } catch (_) { delete memStore[k]; } }
   };
 
-  const state = { session: null, messages: [], busy: false, base: API_BASE, auto: true, timer: null, readIds: new Set(), openId: null, retry: null };
-
+  const state = { address: null, messages: [], busy: false, auto: true, timer: null, readIds: new Set(), openId: null, retry: null };
   try { state.readIds = new Set(JSON.parse(store.get(READ_KEY) || '[]')); } catch (e) {}
 
   /* ---------- helpers ---------- */
@@ -183,43 +181,23 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
 
   class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
 
-  async function api(path, { method = 'GET', body, auth = true } = {}) {
-    // Warn clearly if opened directly via file:// or content:// protocol
-    if (window.location.protocol === 'file:' || window.location.protocol === 'content:') {
-      throw new ApiError('Browser blocked local file access (CORS). Please run this file using a local server (http://localhost) or host it on GitHub Pages / a web host.', 0);
-    }
-
-    const headers = { Accept: 'application/json' };
-    if (body) headers['Content-Type'] = 'application/json';
-    if (auth && state.session && state.session.token) headers.Authorization = 'Bearer ' + state.session.token;
-
+  async function api(url) {
     let res;
     try {
-      res = await fetch(API_BASE + path, {
-        method,
-        headers,
-        body: body ? JSON.stringify(body) : undefined,
-        mode: 'cors',
-        cache: 'no-store'
-      });
+      res = await fetch(url, { method: 'GET', headers: { Accept: 'application/json' }, cache: 'no-store' });
     } catch (e) {
-      console.error('Mail request failed:', method, API_BASE + path, e);
-      throw new ApiError('Connection blocked or offline. Ensure you are running via http:// or https:// (not file://) and have internet access. [' + ((e && e.message) || 'Network Error') + ']', 0);
+      console.error('Catchmail request failed:', url, e);
+      throw new ApiError('Could not reach Catchmail API. Check your internet connection or try again. [' + ((e && e.message) || 'Failed to fetch') + ']', 0);
     }
-
-    if (res.status === 429) throw new ApiError('Too many requests right now. Wait about a minute, then try again.', 429);
-    if (res.status === 204) return null;
-
+    if (res.status === 429) throw new ApiError('Rate limit reached. Please wait a moment and try again.', 429);
     let data = null;
     try { data = await res.json(); } catch (e) {}
     if (!res.ok) {
-      const detail = data && (data.detail || data.message || data['hydra:description']);
-      throw new ApiError(res.status >= 500 ? 'Mail.tm server is temporarily busy. Try again shortly.' : (detail || 'Request failed (' + res.status + ').'), res.status);
+      const detail = data && (data.message || data.error || data.detail);
+      throw new ApiError(detail || 'Request failed (' + res.status + ').', res.status);
     }
     return data;
   }
-
-  const members = (d) => (d && (d['hydra:member'] || d.member)) || (Array.isArray(d) ? d : []);
 
   /* ---------- UI helpers ---------- */
   let toastTimer;
@@ -260,6 +238,7 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
   }
 
   function fmtTime(iso) {
+    if (!iso) return '';
     const d = new Date(iso); if (isNaN(d)) return '';
     const now = new Date();
     const sameDay = d.toDateString() === now.toDateString();
@@ -297,92 +276,28 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
     return bestScore >= 0 ? best : null;
   }
 
-  /* ---------- session ---------- */
-  const saveSession = () => store.set(KEY, JSON.stringify(state.session));
-  function loadSession() {
-    try {
-      const s = JSON.parse(store.get(KEY) || 'null');
-      if (s && s.address && s.password && s.token) {
-        s.base = API_BASE;
-        return s;
-      }
-    } catch (e) {}
-    return null;
+  /* ---------- address & messages ---------- */
+  function generateRandomAddress() {
+    return (rand(6, 'abcdefghjkmnpqrstuvwxyz') + rand(4, '23456789') + rand(2, 'abcdefghjkmnpqrstuvwxyz')) + '@' + DOMAIN;
   }
 
   function renderAddress() {
-    const s = state.session;
-    $('address').textContent = s ? s.address : 'Setting up your inbox…';
-    ['copyBtn', 'delBtn', 'refreshBtn'].forEach((id) => { $(id).disabled = !s; });
+    $('address').textContent = state.address || 'Setting up your inbox…';
+    ['copyBtn', 'delBtn', 'refreshBtn'].forEach((id) => { $(id).disabled = !state.address; });
   }
 
-  async function createAccount() {
-    const doms = members(await api('/domains?page=1', { auth: false }));
-    const usable = doms.filter((d) => d.isActive && !d.isPrivate);
-    if (!usable.length) throw new ApiError('No mail domains are available right now. Try again in a few minutes.', 0);
-    const domain = usable[Math.floor(Math.random() * usable.length)].domain;
-
-    const password = rand(16, 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789');
-    let address = null;
-    for (let i = 0; i < 3 && !address; i++) {
-      const candidate = (rand(5, 'abcdefghjkmnpqrstuvwxyz') + rand(4, '23456789') + rand(2, 'abcdefghjkmnpqrstuvwxyz')) + '@' + domain;
-      try {
-        await api('/accounts', { method: 'POST', body: { address: candidate, password }, auth: false });
-        address = candidate;
-      } catch (e) {
-        if (e.status !== 422) throw e;
-      }
-    }
-    if (!address) throw new ApiError('Couldn’t create an address. Please try again.', 0);
-
-    const tok = await api('/token', { method: 'POST', body: { address, password }, auth: false });
-    return { address, password, token: tok.token, id: tok.id, base: API_BASE };
+  function normalizeMessages(raw) {
+    const arr = Array.isArray(raw) ? raw : (raw && (raw.messages || raw.data || raw.items)) || [];
+    return arr.map((m, idx) => ({
+      id: String(m.id || m._id || m.messageId || idx),
+      fromName: (m.from && (m.from.name || m.from.address)) || m.from || m.sender || 'Unknown sender',
+      fromEmail: (m.from && m.from.address) || m.from || m.sender || '',
+      subject: m.subject || '(No subject)',
+      intro: m.intro || m.snippet || m.text || '',
+      createdAt: m.createdAt || m.created_at || m.date || m.timestamp || ''
+    }));
   }
 
-  async function relogin() {
-    const s = state.session;
-    const tok = await api('/token', { method: 'POST', body: { address: s.address, password: s.password }, auth: false });
-    state.session.token = tok.token; state.session.id = tok.id || s.id;
-    saveSession();
-  }
-
-  async function newAddress() {
-    if (state.busy) return;
-    state.busy = true; clearError();
-    $('newBtn').disabled = true;
-    setStatus('wait', 'Creating');
-    $('address').textContent = 'Creating a new address…';
-    try {
-      state.session = await createAccount();
-      saveSession();
-      state.messages = []; state.openId = null;
-      renderAddress(); renderList(); setStatus('ok', 'Active');
-      toast('New address ready');
-    } catch (e) {
-      state.session = loadSession();
-      renderAddress(); setStatus('err', 'Offline');
-      showError(e.message, newAddress);
-    } finally {
-      state.busy = false; $('newBtn').disabled = false;
-    }
-  }
-
-  async function deleteAddress() {
-    const s = state.session; if (!s) return;
-    try {
-      if (!s.id) await relogin();
-      await api('/accounts/' + state.session.id, { method: 'DELETE' });
-    } catch (e) {
-      if (e.status !== 404 && e.status !== 401) { showError(e.message); return; }
-    }
-    store.del(KEY); store.del(READ_KEY);
-    state.session = null; state.readIds = new Set(); state.messages = [];
-    renderAddress(); renderList();
-    toast('Address deleted');
-    newAddress();
-  }
-
-  /* ---------- inbox ---------- */
   function renderList() {
     const list = $('list');
     const msgs = state.messages;
@@ -396,18 +311,18 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
       list.innerHTML = '<div class="px-6 py-12 text-center">' +
         '<div class="mx-auto w-12 h-12 rounded-2xl flex items-center justify-center mb-3" style="background:rgba(255,255,255,.06)"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-6.9A2 2 0 0 0 16.7 4H7.2a2 2 0 0 0-1.7 1.1Z"/></svg></div>' +
         '<p class="font-medium">No messages yet</p>' +
-        '<p class="text-sm text-slate-400 mt-1">Use the address above to sign up or receive a code. New mail shows up here.</p></div>';
+        '<p class="text-sm text-slate-400 mt-1">Use the address above to receive mail or a verification code.</p></div>';
       return;
     }
+
     list.innerHTML = msgs.map((m) => {
-      const name = (m.from && (m.from.name || m.from.address)) || 'Unknown sender';
       const isNew = !state.readIds.has(m.id);
       return '<button class="row w-full text-left flex items-start gap-3 px-5 py-3.5 border-b border-white/5 last:border-0" data-id="' + esc(m.id) + '">' +
-        '<div class="w-10 h-10 rounded-full shrink-0 flex items-center justify-center text-xs font-semibold" style="background:hsl(' + hueFor(name) + ' 45% 32%)">' + esc(initials(name)) + '</div>' +
+        '<div class="w-10 h-10 rounded-full shrink-0 flex items-center justify-center text-xs font-semibold" style="background:hsl(' + hueFor(m.fromName) + ' 45% 32%)">' + esc(initials(m.fromName)) + '</div>' +
         '<div class="min-w-0 flex-1">' +
-          '<div class="flex items-baseline justify-between gap-2"><span class="truncate text-sm ' + (isNew ? 'font-semibold text-white' : 'text-slate-300') + '">' + esc(name) + '</span><span class="text-[11px] text-slate-500 shrink-0">' + esc(fmtTime(m.createdAt)) + '</span></div>' +
-          '<p class="truncate text-sm ' + (isNew ? 'text-slate-100' : 'text-slate-400') + '">' + esc(m.subject || '(No subject)') + '</p>' +
-          '<p class="truncate text-xs text-slate-500">' + esc(m.intro || '') + '</p>' +
+          '<div class="flex items-baseline justify-between gap-2"><span class="truncate text-sm ' + (isNew ? 'font-semibold text-white' : 'text-slate-300') + '">' + esc(m.fromName) + '</span><span class="text-[11px] text-slate-500 shrink-0">' + esc(fmtTime(m.createdAt)) + '</span></div>' +
+          '<p class="truncate text-sm ' + (isNew ? 'text-slate-100' : 'text-slate-400') + '">' + esc(m.subject) + '</p>' +
+          '<p class="truncate text-xs text-slate-500">' + esc(m.intro) + '</p>' +
         '</div>' +
         (isNew ? '<span class="w-2 h-2 rounded-full mt-2 shrink-0" style="background:#6d8bff" aria-label="Unread"></span>' : '') +
       '</button>';
@@ -415,22 +330,54 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
   }
 
   async function fetchMessages(manual) {
-    if (!state.session || (state.busy && !manual)) return;
+    if (!state.address) return;
     const icon = $('refreshIcon');
     if (manual) icon.classList.add('spin');
     try {
-      let data;
-      try { data = await api('/messages?page=1'); }
-      catch (e) { if (e.status === 401) { await relogin(); data = await api('/messages?page=1'); } else throw e; }
-      state.messages = members(data);
-      clearError(); setStatus('ok', 'Active');
+      const data = await api(API_BASE + '/mailbox?address=' + encodeURIComponent(state.address));
+      state.messages = normalizeMessages(data);
+      clearError();
+      setStatus('ok', 'Active');
       renderList();
     } catch (e) {
       setStatus('err', e.status === 429 ? 'Rate limited' : 'Offline');
-      if (manual || e.status === 429) showError(e.message, () => fetchMessages(true));
+      if (manual || e.status === 429 || !state.messages.length) {
+        showError(e.message, () => fetchMessages(true));
+      }
     } finally {
       if (manual) setTimeout(() => icon.classList.remove('spin'), 400);
     }
+  }
+
+  async function newAddress() {
+    if (state.busy) return;
+    state.busy = true;
+    clearError();
+    $('newBtn').disabled = true;
+    setStatus('wait', 'Creating');
+    const addr = generateRandomAddress();
+    state.address = addr;
+    store.set(ADDR_KEY, addr);
+    state.messages = [];
+    state.openId = null;
+    renderAddress();
+    renderList();
+    await fetchMessages(false);
+    toast('New address ready');
+    state.busy = false;
+    $('newBtn').disabled = false;
+  }
+
+  function resetAddress() {
+    store.del(ADDR_KEY);
+    store.del(READ_KEY);
+    state.address = null;
+    state.readIds = new Set();
+    state.messages = [];
+    renderAddress();
+    renderList();
+    toast('Address reset');
+    newAddress();
   }
 
   function schedule() {
@@ -445,8 +392,8 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
     state.openId = id;
     const meta = state.messages.find((m) => m.id === id) || {};
     $('vSubject').textContent = meta.subject || '(No subject)';
-    $('vName').textContent = (meta.from && (meta.from.name || meta.from.address)) || '';
-    $('vEmail').textContent = (meta.from && meta.from.address) || '';
+    $('vName').textContent = meta.fromName || '';
+    $('vEmail').textContent = meta.fromEmail || '';
     $('vTime').textContent = fmtTime(meta.createdAt);
     $('otpBar').classList.add('hidden');
     $('vBody').innerHTML = '<div class="h-full flex items-center justify-center text-sm text-slate-500">Loading message…</div>';
@@ -455,17 +402,22 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
     $('vClose').focus();
 
     try {
-      const m = await api('/messages/' + encodeURIComponent(id));
+      const m = await api(API_BASE + '/message/' + encodeURIComponent(id) + '?mailbox=' + encodeURIComponent(state.address));
       if (state.openId !== id) return;
-      $('vSubject').textContent = m.subject || '(No subject)';
-      $('vName').textContent = (m.from && (m.from.name || m.from.address)) || '';
-      $('vEmail').textContent = (m.from && m.from.address) || '';
-      $('vTime').textContent = fmtTime(m.createdAt);
+      const subj = m.subject || meta.subject || '(No subject)';
+      const fromName = (m.from && (m.from.name || m.from.address)) || m.from || meta.fromName || '';
+      const fromEmail = (m.from && m.from.address) || m.from || meta.fromEmail || '';
+      const createdAt = m.createdAt || m.created_at || m.date || meta.createdAt || '';
 
-      const html = Array.isArray(m.html) ? m.html.join('') : (m.html || '');
-      const text = m.text || '';
+      $('vSubject').textContent = subj;
+      $('vName').textContent = fromName;
+      $('vEmail').textContent = fromEmail;
+      $('vTime').textContent = fmtTime(createdAt);
+
+      const html = Array.isArray(m.html) ? m.html.join('') : (m.html || m.bodyHtml || '');
+      const text = m.text || m.bodyText || m.body || meta.intro || '';
       const plainForOtp = text || html.replace(/<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ');
-      const code = findOtp((m.subject ? m.subject + ' ' : '') + plainForOtp);
+      const code = findOtp((subj ? subj + ' ' : '') + plainForOtp);
       if (code) { $('otpCode').textContent = code; $('otpBar').classList.remove('hidden'); }
 
       const body = $('vBody'); body.innerHTML = '';
@@ -489,11 +441,6 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
         state.readIds.add(id);
         store.set(READ_KEY, JSON.stringify([...state.readIds]));
         renderList();
-        fetch(API_BASE + '/messages/' + encodeURIComponent(id), {
-          method: 'PATCH',
-          headers: { Authorization: 'Bearer ' + state.session.token, 'Content-Type': 'application/merge-patch+json' },
-          body: '{}'
-        }).catch(() => {});
       }
     } catch (e) {
       $('vBody').innerHTML = '<div class="h-full flex items-center justify-center text-center px-6 text-sm text-rose-600">' + esc(e.message) + '</div>';
@@ -503,11 +450,11 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
   function closeViewer() { state.openId = null; $('viewer').classList.add('hidden'); document.body.style.overflow = ''; }
 
   /* ---------- events ---------- */
-  $('copyBtn').addEventListener('click', () => state.session && copyText(state.session.address, 'Address copied'));
+  $('copyBtn').addEventListener('click', () => state.address && copyText(state.address, 'Address copied'));
   $('newBtn').addEventListener('click', newAddress);
   $('delBtn').addEventListener('click', () => { $('confirm').classList.remove('hidden'); $('cNo').focus(); });
   $('cNo').addEventListener('click', () => $('confirm').classList.add('hidden'));
-  $('cYes').addEventListener('click', () => { $('confirm').classList.add('hidden'); deleteAddress(); });
+  $('cYes').addEventListener('click', () => { $('confirm').classList.add('hidden'); resetAddress(); });
   $('refreshBtn').addEventListener('click', () => fetchMessages(true));
   $('autoSwitch').addEventListener('click', () => { state.auto = !state.auto; schedule(); });
   $('errorRetry').addEventListener('click', () => { if (state.retry) { clearError(); state.retry(); } });
@@ -516,27 +463,27 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
   $('viewerBack').addEventListener('click', closeViewer);
   $('otpCopy').addEventListener('click', () => copyText($('otpCode').textContent, 'Code copied'));
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { $('confirm').classList.add('hidden'); closeViewer(); } });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && state.session) fetchMessages(false); });
-  window.addEventListener('online', () => { if (state.session) fetchMessages(false); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && state.address) fetchMessages(false); });
+  window.addEventListener('online', () => { if (state.address) fetchMessages(false); });
 
   /* ---------- init ---------- */
   (async function init() {
-    state.session = loadSession();
-    renderAddress(); renderList(); schedule();
-    if (state.session) {
+    const saved = store.get(ADDR_KEY);
+    if (saved) {
+      state.address = saved;
+      renderAddress();
+      renderList();
+      schedule();
       setStatus('wait', 'Connecting');
       await fetchMessages(false);
-      try { await api('/me'); } catch (e) {
-        if (e.status === 401 || e.status === 404) {
-          try { await relogin(); } catch (e2) { if (e2.status === 401 || e2.status === 404) { store.del(KEY); state.session = null; newAddress(); } }
-        }
-      }
     } else {
-      newAddress();
+      renderAddress();
+      renderList();
+      schedule();
+      await newAddress();
     }
   })();
 })();
 </script>
 </body>
 </html>
-```
