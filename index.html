@@ -84,7 +84,7 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
 
   <!-- Error banner -->
   <div id="errorBox" class="hidden mt-3 rounded-2xl px-4 py-3 text-sm flex items-start gap-3" style="background:rgba(244,63,94,.12);border:1px solid rgba(244,63,94,.3);color:#fecdd3" role="alert">
-    <span id="errorText" class="flex-1"></span>
+    <span id="errorText" class="flex-1 leading-relaxed"></span>
     <button id="errorRetry" class="font-semibold underline underline-offset-2 shrink-0">Try again</button>
   </div>
 
@@ -159,40 +159,62 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
 <script>
 (() => {
   'use strict';
-  const API = 'https://api.mail.tm';
+  // Only use the active, verified Mail.tm endpoint
+  const API_BASE = 'https://api.mail.tm';
   const KEY = 'tempmail_pro_session';
   const READ_KEY = 'tempmail_pro_read';
   const $ = (id) => document.getElementById(id);
 
-  const state = { session: null, messages: [], busy: false, auto: true, timer: null, readIds: new Set(), openId: null, retry: null };
+  // Safe in-memory fallback if localStorage is blocked in restrictive WebViews
+  const memStore = {};
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch (_) { return memStore[k] || null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (_) { memStore[k] = v; } },
+    del(k) { try { localStorage.removeItem(k); } catch (_) { delete memStore[k]; } }
+  };
 
-  try { state.readIds = new Set(JSON.parse(localStorage.getItem(READ_KEY) || '[]')); } catch (e) {}
+  const state = { session: null, messages: [], busy: false, base: API_BASE, auto: true, timer: null, readIds: new Set(), openId: null, retry: null };
+
+  try { state.readIds = new Set(JSON.parse(store.get(READ_KEY) || '[]')); } catch (e) {}
 
   /* ---------- helpers ---------- */
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const rand = (len, chars) => { const a = new Uint32Array(len); crypto.getRandomValues(a); return Array.from(a, (n) => chars[n % chars.length]).join(''); };
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
 
   async function api(path, { method = 'GET', body, auth = true } = {}) {
+    // Warn clearly if opened directly via file:// or content:// protocol
+    if (window.location.protocol === 'file:' || window.location.protocol === 'content:') {
+      throw new ApiError('Browser blocked local file access (CORS). Please run this file using a local server (http://localhost) or host it on GitHub Pages / a web host.', 0);
+    }
+
     const headers = { Accept: 'application/json' };
     if (body) headers['Content-Type'] = 'application/json';
     if (auth && state.session && state.session.token) headers.Authorization = 'Bearer ' + state.session.token;
+
     let res;
     try {
-      res = await fetch(API + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+      res = await fetch(API_BASE + path, {
+        method,
+        headers,
+        body: body ? JSON.stringify(body) : undefined,
+        mode: 'cors',
+        cache: 'no-store'
+      });
     } catch (e) {
-      console.error('Mail.tm request failed:', method, path, e);
-      throw new ApiError('Can’t reach the mail server. Check your internet connection and try again. [' + method + ' ' + path.split('?')[0] + ': ' + ((e && e.message) || 'network error') + ']', 0);
+      console.error('Mail request failed:', method, API_BASE + path, e);
+      throw new ApiError('Connection blocked or offline. Ensure you are running via http:// or https:// (not file://) and have internet access. [' + ((e && e.message) || 'Network Error') + ']', 0);
     }
+
     if (res.status === 429) throw new ApiError('Too many requests right now. Wait about a minute, then try again.', 429);
     if (res.status === 204) return null;
+
     let data = null;
     try { data = await res.json(); } catch (e) {}
     if (!res.ok) {
       const detail = data && (data.detail || data.message || data['hydra:description']);
-      throw new ApiError(res.status >= 500 ? 'Mail.tm is having trouble. Try again shortly.' : (detail || 'Request failed (' + res.status + ').'), res.status);
+      throw new ApiError(res.status >= 500 ? 'Mail.tm server is temporarily busy. Try again shortly.' : (detail || 'Request failed (' + res.status + ').'), res.status);
     }
     return data;
   }
@@ -206,7 +228,7 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
     $('toastText').textContent = msg;
     t.style.opacity = '1'; t.style.transform = 'translate(-50%,0)';
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { t.style.opacity = '0'; t.style.transform = 'translate(-50%,12px)'; }, 2000);
+    toastTimer = setTimeout(() => { t.style.opacity = '0'; t.style.transform = 'translate(-50%,12px)'; }, 2200);
   }
 
   function setStatus(kind, text) {
@@ -232,7 +254,7 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
       document.body.appendChild(ta); ta.select();
       let ok = false; try { ok = document.execCommand('copy'); } catch (_) {}
       ta.remove();
-      if (!ok) { toast('Couldn’t copy. Select the text and copy it manually.'); return; }
+      if (!ok) { toast('Couldn’t copy. Select the text manually.'); return; }
     }
     toast(okMsg);
   }
@@ -246,7 +268,10 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
       : d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', ' + d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   }
 
-  function initials(s) { const p = String(s || '?').replace(/[^A-Za-z0-9 ]/g, ' ').trim().split(/\s+/); return ((p[0] || '?')[0] + (p[1] ? p[1][0] : '')).toUpperCase(); }
+  function initials(s) {
+    const p = String(s || '?').replace(/[^A-Za-z0-9 ]/g, ' ').trim().split(/\s+/);
+    return ((p[0] || '?')[0] + (p[1] ? p[1][0] : '')).toUpperCase();
+  }
 
   const hues = [225, 190, 265, 160, 330, 35];
   const hueFor = (s) => hues[Array.from(String(s)).reduce((a, c) => a + c.charCodeAt(0), 0) % hues.length];
@@ -273,9 +298,15 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
   }
 
   /* ---------- session ---------- */
-  const saveSession = () => localStorage.setItem(KEY, JSON.stringify(state.session));
+  const saveSession = () => store.set(KEY, JSON.stringify(state.session));
   function loadSession() {
-    try { const s = JSON.parse(localStorage.getItem(KEY) || 'null'); if (s && s.address && s.password && s.token) return s; } catch (e) {}
+    try {
+      const s = JSON.parse(store.get(KEY) || 'null');
+      if (s && s.address && s.password && s.token) {
+        s.base = API_BASE;
+        return s;
+      }
+    } catch (e) {}
     return null;
   }
 
@@ -299,13 +330,13 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
         await api('/accounts', { method: 'POST', body: { address: candidate, password }, auth: false });
         address = candidate;
       } catch (e) {
-        if (e.status !== 422) throw e; // 422 = address taken, try another
+        if (e.status !== 422) throw e;
       }
     }
     if (!address) throw new ApiError('Couldn’t create an address. Please try again.', 0);
 
     const tok = await api('/token', { method: 'POST', body: { address, password }, auth: false });
-    return { address, password, token: tok.token, id: tok.id };
+    return { address, password, token: tok.token, id: tok.id, base: API_BASE };
   }
 
   async function relogin() {
@@ -344,7 +375,7 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
     } catch (e) {
       if (e.status !== 404 && e.status !== 401) { showError(e.message); return; }
     }
-    localStorage.removeItem(KEY); localStorage.removeItem(READ_KEY);
+    store.del(KEY); store.del(READ_KEY);
     state.session = null; state.readIds = new Set(); state.messages = [];
     renderAddress(); renderList();
     toast('Address deleted');
@@ -384,7 +415,7 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
   }
 
   async function fetchMessages(manual) {
-    if (!state.session || state.busy && !manual) return;
+    if (!state.session || (state.busy && !manual)) return;
     const icon = $('refreshIcon');
     if (manual) icon.classList.add('spin');
     try {
@@ -456,9 +487,13 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
 
       if (!state.readIds.has(id)) {
         state.readIds.add(id);
-        localStorage.setItem(READ_KEY, JSON.stringify([...state.readIds]));
+        store.set(READ_KEY, JSON.stringify([...state.readIds]));
         renderList();
-        fetch(API + '/messages/' + encodeURIComponent(id), { method: 'PATCH', headers: { Authorization: 'Bearer ' + state.session.token, 'Content-Type': 'application/merge-patch+json' }, body: '{}' }).catch(() => {});
+        fetch(API_BASE + '/messages/' + encodeURIComponent(id), {
+          method: 'PATCH',
+          headers: { Authorization: 'Bearer ' + state.session.token, 'Content-Type': 'application/merge-patch+json' },
+          body: '{}'
+        }).catch(() => {});
       }
     } catch (e) {
       $('vBody').innerHTML = '<div class="h-full flex items-center justify-center text-center px-6 text-sm text-rose-600">' + esc(e.message) + '</div>';
@@ -491,10 +526,9 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
     if (state.session) {
       setStatus('wait', 'Connecting');
       await fetchMessages(false);
-      // If the saved account no longer exists, start fresh
       try { await api('/me'); } catch (e) {
         if (e.status === 401 || e.status === 404) {
-          try { await relogin(); } catch (e2) { if (e2.status === 401 || e2.status === 404) { localStorage.removeItem(KEY); state.session = null; newAddress(); } }
+          try { await relogin(); } catch (e2) { if (e2.status === 401 || e2.status === 404) { store.del(KEY); state.session = null; newAddress(); } }
         }
       }
     } else {
@@ -505,3 +539,4 @@ tailwind.config = { theme: { extend: { fontFamily: { sans: ['Poppins', 'system-u
 </script>
 </body>
 </html>
+```
